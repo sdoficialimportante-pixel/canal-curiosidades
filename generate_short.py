@@ -4,6 +4,7 @@ Flujo: tema (Gemini gratis o banco de datos propio) -> voz (edge-tts) ->
 fondos (Pixabay) -> montaje con subtitulos (ffmpeg) -> subida (YouTube Data API).
 """
 import asyncio
+import datetime
 import json
 import os
 import pathlib
@@ -209,6 +210,75 @@ def bank_script(used):
     return pending[0] if pending else None
 
 
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+         "septiembre", "octubre", "noviembre", "diciembre"]
+# Se saltan sucesos violentos o delicados para no tener problemas con YouTube.
+_SENSIBLE = ("asesin", "masacre", "atentado", "terroris", "genocid", "violaci", "suicid", "bombardeo",
+             "ejecuta", "fusila", "tortur", "secuestr", "tiroteo", "matan", "mueren", "muertos", "holocausto")
+_BG_KEYWORDS = ["old city street", "ancient ruins", "old books library", "vintage film", "historic architecture",
+                "old map", "clock time", "stone castle"]
+
+
+def _year_text(year):
+    return f"{abs(year)} antes de Cristo" if year < 0 else str(year)
+
+
+def wikipedia_script(used):
+    """Reserva casi infinita: efemerides reales de Wikipedia (un dia como hoy)."""
+    headers = {"User-Agent": "un-dato-curioso-bot/1.0 (https://github.com/sdoficialimportante-pixel/canal-curiosidades)"}
+    today = datetime.date.today()
+    for delta in range(0, 5):
+        day = today + datetime.timedelta(days=delta)
+        for kind in ("selected", "events"):
+            try:
+                r = requests.get(
+                    f"https://es.wikipedia.org/api/rest_v1/feed/onthisday/{kind}/{day.month:02d}/{day.day:02d}",
+                    headers=headers, timeout=30,
+                )
+                if r.status_code != 200:
+                    log(f"Wikipedia {kind} {day}: error {r.status_code}")
+                    continue
+                items = r.json().get(kind, [])
+            except Exception as exc:
+                log(f"Wikipedia {kind} {day}: fallo ({type(exc).__name__}: {exc})")
+                continue
+            candidates = []
+            for it in items:
+                text = re.sub(r"\s+", " ", str(it.get("text", ""))).strip().rstrip(".")
+                year = it.get("year")
+                if not isinstance(year, int) or not (40 <= len(text) <= 320):
+                    continue
+                if any(w in text.lower() for w in _SENSIBLE):
+                    continue
+                topic = f"{_year_text(year)}: {text}"
+                if topic in used:
+                    continue
+                pages = it.get("pages") or []
+                page_title = (pages[0].get("normalizedtitle") or pages[0].get("title") or "") if pages else ""
+                candidates.append((topic, text, year, page_title.replace("_", " ")))
+            if not candidates:
+                continue
+            topic, text, year, page_title = random.choice(candidates)
+            fecha = f"{day.day} de {MESES[day.month - 1]}"
+            intro = (f"¿Sabes qué pasó un día como hoy, {fecha}? " if delta == 0
+                     else f"¿Sabes qué pasó un {fecha}? ")
+            narration = (f"{intro}En el año {_year_text(year)}: {text}. "
+                         "La historia está llena de momentos como este. "
+                         "Sígueme para descubrir un dato curioso cada día.")
+            head = (page_title[:35] + ": ") if page_title else ""
+            title = f"{head}{fecha} de {_year_text(year)} #Shorts"[:95]
+            log(f"Reserva de Wikipedia: {topic}")
+            return {
+                "topic": topic,
+                "title": title,
+                "description": f"{text}.\n\nFuente: Wikipedia (CC BY-SA 4.0).\n#Shorts #historia #curiosidades",
+                "tags": ["un día como hoy", "historia", "efemérides", "curiosidades", "datos curiosos"],
+                "narration": narration,
+                "keywords": random.sample(_BG_KEYWORDS, 4),
+            }
+    return None
+
+
 def choose_script(used):
     """Gemini propone, Gemini verifica. Si no hay un dato verificado, se usa el banco
     (datos revisados a mano) y, si tampoco queda nada, no se publica."""
@@ -228,8 +298,12 @@ def choose_script(used):
         log(f"Intento {attempt}: dato descartado ({'dudoso' if ok is False else 'sin verificar'}): {data['topic']}")
         rejected.append(data["topic"])
         time.sleep(5)
-    log("Se usa el banco de datos revisados.")
-    return bank_script(used)
+    data = bank_script(used)
+    if data:
+        log("Se usa el banco de datos revisados.")
+        return data
+    log("El banco esta agotado; se usa la reserva de efemerides de Wikipedia.")
+    return wikipedia_script(used)
 
 
 # ----------------------------------------------------------------------- voz
