@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 
 import requests
 
@@ -40,22 +41,50 @@ def log(msg):
 
 
 # ---------------------------------------------------------------- tema y guion
+CATEGORIES = [
+    "animales", "espacio y astronomia", "historia antigua", "cuerpo humano", "inventos y objetos cotidianos",
+    "oceanos y naturaleza", "geografia y paises", "fisica y quimica", "historia moderna", "plantas y alimentos",
+]
+_STOP = {"que", "los", "las", "del", "con", "por", "para", "una", "uno", "unos", "unas", "como", "mas", "pero",
+         "sus", "son", "fue", "han", "hay", "esta", "este", "esto", "ese", "esa", "muy", "tiene", "tienen"}
+
+
+def _stems(text):
+    t = unicodedata.normalize("NFD", text.lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    words = re.findall(r"[a-z0-9]+", t)
+    return {w[:5] for w in words if w not in _STOP and (len(w) > 2 or w.isdigit())}
+
+
+def is_duplicate(topic, previous, threshold=0.5):
+    """True si el tema se parece demasiado a alguno ya publicado (aunque este escrito con otras palabras)."""
+    a = _stems(topic)
+    for old in previous:
+        b = _stems(old)
+        if a and b and len(a & b) / min(len(a), len(b)) >= threshold:
+            return True
+    return False
+
+
 def load_used():
     if USED_FILE.exists():
         return json.loads(USED_FILE.read_text(encoding="utf-8"))
     return []
 
 
-def gemini_script(used):
+def gemini_script(used, category=None):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         return None
+    categoria = f"La categoria de hoy es: {category}. " if category else ""
+    usados = " | ".join(used[-80:]) or "ninguno"
     prompt = (
         "Eres guionista de un canal de YouTube Shorts en espanol de curiosidades. "
-        "Elige UN dato curioso real, verificable y poco conocido (ciencia, historia, cuerpo humano, "
-        "espacio, animales o historia de objetos cotidianos). No inventes nada. "
-        "Evita mitos populares, leyendas y datos que los expertos discuten: solo hechos bien documentados por fuentes cientificas o historicas fiables. "
-        "No repitas estos temas ya publicados: " + (" | ".join(used) or "ninguno") + ". "
+        "Elige UN dato curioso real, verificable y poco conocido. No inventes nada. "
+        + categoria
+        + "Evita mitos populares, leyendas y datos que los expertos discuten: solo hechos bien documentados "
+        "por fuentes cientificas o historicas fiables. "
+        "No repitas estos temas ya publicados, ni el mismo dato con otras palabras: " + usados + ". "
         "Responde SOLO con JSON con estas claves: "
         '"topic" (el dato en una frase), '
         '"title" (maximo 70 caracteres, termina con #Shorts), '
@@ -184,10 +213,15 @@ def choose_script(used):
     """Gemini propone, Gemini verifica. Si no hay un dato verificado, se usa el banco
     (datos revisados a mano) y, si tampoco queda nada, no se publica."""
     rejected = []
+    category = CATEGORIES[len(used) % len(CATEGORIES)]
     for attempt in range(1, 6):
-        data = gemini_script(used + rejected)
+        data = gemini_script(used + rejected, category)
         if not data:
             break
+        if is_duplicate(data["topic"], used):
+            log(f"Intento {attempt}: tema repetido o muy parecido a uno ya publicado: {data['topic']}")
+            rejected.append(data["topic"])
+            continue
         ok = verify_script(data)
         if ok:
             return data
