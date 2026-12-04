@@ -476,6 +476,79 @@ def upload(video_path, data):
     return resp["id"]
 
 
+# ------------------------------------------------------------------- Instagram
+def instagram_caption(data):
+    base = data["description"].split("Fuente:")[0].strip()
+    base = re.sub(r"#\w+", "", base).strip()
+    title = re.sub(r"#\w+", "", data["title"]).strip()
+    caption = f"{title}\n\n{base}\n\n#curiosidades #datoscuriosos #sabiasque #shorts"
+    if "Fuente:" in data["description"]:
+        caption += "\n\nFuente: Wikipedia (CC BY-SA 4.0)."
+    return caption[:2100]
+
+
+def post_instagram(video_path, data):
+    """Publica el mismo video como Reel en Instagram (API oficial de Meta, gratuita).
+    Se ejecuta solo si existen IG_ACCESS_TOKEN; un fallo aqui no afecta a YouTube."""
+    token = os.getenv("IG_ACCESS_TOKEN")
+    if not token:
+        log("Instagram: sin IG_ACCESS_TOKEN, se omite.")
+        return None
+    # Las apps nuevas de Meta usan "Unified Login": host graph.facebook.com y el ID de la cuenta de Instagram.
+    host = os.getenv("IG_GRAPH_HOST") or "graph.facebook.com"
+    version = os.getenv("IG_API_VERSION") or "v26.0"
+    base = f"https://{host}/{version}"
+    headers = {"Authorization": f"Bearer {token}"}
+    user = os.getenv("IG_USER_ID")
+    if not user:
+        acc = requests.get(f"{base}/me/assigned_instagram_accounts", headers=headers, timeout=30)
+        if acc.status_code != 200 or not acc.json().get("data"):
+            raise RuntimeError(f"no se pudo obtener la cuenta de Instagram: {acc.status_code} {acc.text[:200]}")
+        user = acc.json()["data"][0]["id"]
+
+    # 1) contenedor con subida directa del archivo (no hace falta alojarlo en ningun sitio)
+    r = requests.post(
+        f"{base}/{user}/media",
+        headers=headers,
+        data={"media_type": "REELS", "upload_type": "resumable",
+              "caption": instagram_caption(data), "share_to_feed": "true"},
+        timeout=60,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"crear contenedor: {r.status_code} {r.text[:200]}")
+    info = r.json()
+    container, upload_uri = info["id"], info["uri"]
+
+    # 2) subir el video
+    size = os.path.getsize(video_path)
+    with open(video_path, "rb") as fh:
+        up = requests.post(
+            upload_uri,
+            headers={"Authorization": f"OAuth {token}", "offset": "0", "file_size": str(size)},
+            data=fh,
+            timeout=300,
+        )
+    if up.status_code != 200:
+        raise RuntimeError(f"subir video: {up.status_code} {up.text[:200]}")
+
+    # 3) esperar a que Instagram lo procese
+    status = "IN_PROGRESS"
+    for _ in range(30):
+        st = requests.get(f"{base}/{container}", headers=headers, params={"fields": "status_code"}, timeout=30)
+        status = st.json().get("status_code", "IN_PROGRESS") if st.status_code == 200 else "IN_PROGRESS"
+        if status in ("FINISHED", "ERROR", "EXPIRED"):
+            break
+        time.sleep(10)
+    if status != "FINISHED":
+        raise RuntimeError(f"el video no llego a procesarse (estado {status})")
+
+    # 4) publicar
+    pub = requests.post(f"{base}/{user}/media_publish", headers=headers, data={"creation_id": container}, timeout=60)
+    if pub.status_code != 200:
+        raise RuntimeError(f"publicar: {pub.status_code} {pub.text[:200]}")
+    return pub.json().get("id")
+
+
 # ------------------------------------------------------------------------ main
 def main():
     WORK.mkdir(exist_ok=True)
@@ -510,6 +583,12 @@ def main():
         return
     video_id = upload(out_path, data)
     log(f"Subido: https://youtube.com/shorts/{video_id}")
+    try:
+        ig_id = post_instagram(out_path, data)
+        if ig_id:
+            log(f"Publicado tambien en Instagram (id {ig_id}).")
+    except Exception as exc:  # Instagram nunca debe romper la subida a YouTube
+        log(f"Instagram: no se pudo publicar ({exc})")
     used.append(data["topic"])
     USED_FILE.write_text(json.dumps(used, ensure_ascii=False, indent=2), encoding="utf-8")
 
