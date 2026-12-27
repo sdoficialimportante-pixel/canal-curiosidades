@@ -57,6 +57,14 @@ def _stems(text):
     return {w[:5] for w in words if w not in _STOP and (len(w) > 2 or w.isdigit())}
 
 
+_RISKY = re.compile(r"\b(m[aá]s|menos)\b[^.]{0,45}\bconocid[oa]s?\b|\b[uú]nic[oa]s?\b[^.]{0,30}\bconocid", re.IGNORECASE)
+
+
+def is_risky_claim(data):
+    """Descarta afirmaciones tipo 'el mas denso conocido' o 'el unico conocido', dificiles de comprobar."""
+    return bool(_RISKY.search(data["topic"] + " " + data["narration"]))
+
+
 def is_duplicate(topic, previous, threshold=0.5):
     """True si el tema se parece demasiado a alguno ya publicado (aunque este escrito con otras palabras)."""
     a = _stems(topic)
@@ -85,6 +93,9 @@ def gemini_script(used, category=None):
         + categoria
         + "Evita mitos populares, leyendas y datos que los expertos discuten: solo hechos bien documentados "
         "por fuentes cientificas o historicas fiables. "
+        "No uses superlativos ni afirmaciones absolutas (el mas, la unica, el primero, el mas conocido, nunca, siempre) "
+        "salvo que sean un dato clasico fuera de toda duda, y no cites objetos o personas muy oscuros: "
+        "prefiere hechos generales, muy contrastados y faciles de comprobar. "
         "No repitas estos temas ya publicados, ni el mismo dato con otras palabras: " + usados + ". "
         "Responde SOLO con JSON con estas claves: "
         '"topic" (el dato en una frase), '
@@ -166,6 +177,8 @@ def verify_script(data):
         f"TEMA: {data['topic']}\nTEXTO: {data['narration']}\n\n"
         "Revisa TODAS las afirmaciones, incluidos numeros, fechas, diferencias de tiempo y comparaciones: "
         "haz las cuentas tu mismo. "
+        "Si hay superlativos o absolutos (el mas, la unica, el primero, el mas conocido, nunca, siempre), "
+        "comprueba que sean ciertos y aceptados por los expertos; si no estas seguro, responde dudoso. "
         "Responde SOLO con un JSON: {\"veredicto\": \"verdadero\" | \"dudoso\" | \"falso\", \"motivo\": \"una frase\"}. "
         "Usa \"verdadero\" unicamente si estas seguro de que TODO es correcto y bien documentado, y no es un mito, "
         "una leyenda ni un dato discutido. Ante la minima duda, responde \"dudoso\"."
@@ -290,6 +303,10 @@ def choose_script(used):
             break
         if is_duplicate(data["topic"], used):
             log(f"Intento {attempt}: tema repetido o muy parecido a uno ya publicado: {data['topic']}")
+            rejected.append(data["topic"])
+            continue
+        if is_risky_claim(data):
+            log(f"Intento {attempt}: afirmacion con superlativo dificil de comprobar, descartada: {data['topic']}")
             rejected.append(data["topic"])
             continue
         ok = verify_script(data)
